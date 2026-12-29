@@ -3,6 +3,10 @@
  * https://github.com/ankan-ban/llama2.cu/blob/master/llama2.cu
  * and structured in a way that hopefully makes keeping it
  * up-to-date straightforward.
+ *
+ * Vortex port of run.cu from https://github.com/rogerallen/llama2.cu
+ * (commit 4cd55c1, MIT license, see LICENSE). Built without USE_CUDA:
+ * matmul runs on Vortex, everything else runs on the CPU.
  */
 
 #include <stdio.h>
@@ -17,6 +21,13 @@
 #else
     #include <unistd.h>
     #include <sys/mman.h>
+#endif
+
+#ifndef USE_CUDA
+#include <algorithm>
+#include <vector>
+#include <vortex2.h>
+#include "common.h"
 #endif
 
 #ifdef USE_CUDA
@@ -426,9 +437,72 @@ void matmul(float* xout, float* x, float* w, int n, int d) {
     cublasSgemv(g_cublas_handle, CUBLAS_OP_T, n, d, &alpha, w, n, x, 1, &beta, xout, 1);
 }
 #else
-void matmul(float* xout, float* x, float* w, int n, int d) {
+// ----------------------------------------------------------------------------
+// Vortex: only matmul runs on the device
+
+vx_device_h device   = nullptr;
+vx_queue_h  queue    = nullptr;
+vx_module_h module_  = nullptr;
+vx_kernel_h kernel   = nullptr;
+vx_buffer_h w_buffer = nullptr; // all weights of the model, uploaded once
+vx_buffer_h x_buffer = nullptr; // input vector of the current matmul
+vx_buffer_h y_buffer = nullptr; // output vector of the current matmul
+kernel_arg_t kernel_arg = {};
+uint64_t w_addr = 0;            // where the weights start on the device
+float* w_host = nullptr;        // where the weights start on the CPU
+
+void vortex_cleanup() {
+    if (device) {
+        if (w_buffer) vx_buffer_release(w_buffer);
+        if (x_buffer) vx_buffer_release(x_buffer);
+        if (y_buffer) vx_buffer_release(y_buffer);
+        if (kernel)   vx_kernel_release(kernel);
+        if (module_)  vx_module_release(module_);
+        if (queue)    vx_queue_release(queue);
+        vx_device_dump_perf(device, stdout); // total of all matmuls
+        vx_device_release(device);
+    }
+}
+
+#define RT_CHECK(_expr)                                         \
+   do {                                                         \
+     int _ret = _expr;                                          \
+     if (0 == _ret)                                             \
+       break;                                                   \
+     printf("Error: '%s' returned %d!\n", #_expr, (int)_ret);   \
+     vortex_cleanup();                                          \
+     exit(-1);                                                  \
+   } while (false)
+
+void vortex_init(Transformer* t) {
+    Config* p = &t->config;
+
+    RT_CHECK(vx_device_open(0, &device));
+    vx_queue_info_t qi = { sizeof(qi), nullptr, VX_QUEUE_PRIORITY_NORMAL, 0 };
+    RT_CHECK(vx_queue_create(device, &qi, &queue));
+
+    // upload all weights once. they come right after the Config in the file
+    w_host = t->data + sizeof(Config)/sizeof(float);
+    uint64_t w_size = t->file_size - sizeof(Config);
+    RT_CHECK(vx_buffer_create(device, w_size, VX_MEM_READ, &w_buffer));
+    RT_CHECK(vx_buffer_address(w_buffer, &w_addr));
+    RT_CHECK(vx_enqueue_write(queue, w_buffer, 0, w_host, w_size, 0, nullptr, nullptr));
+
+    // every matmul reuses the same x and y, so make room for the largest ones
+    uint64_t x_size = std::max(p->dim, p->hidden_dim) * sizeof(float);
+    uint64_t y_size = std::max({p->dim, p->hidden_dim, p->vocab_size}) * sizeof(float);
+    RT_CHECK(vx_buffer_create(device, x_size, VX_MEM_READ, &x_buffer));
+    RT_CHECK(vx_buffer_address(x_buffer, &kernel_arg.x_addr));
+    RT_CHECK(vx_buffer_create(device, y_size, VX_MEM_WRITE, &y_buffer));
+    RT_CHECK(vx_buffer_address(y_buffer, &kernel_arg.y_addr));
+
+    RT_CHECK(vx_module_load_file(device, "kernel.vxbin", &module_));
+    RT_CHECK(vx_module_get_kernel(module_, "main", &kernel));
+}
+
+// the original CPU matmul, kept as the reference for check_matmul
+void matmul_cpu(float* xout, float* x, float* w, int n, int d) {
     // W (d,n) @ x (n,) -> xout (d,)
-    // by far the most amount of time is spent inside this little function
     int i;
     #pragma omp parallel for private(i)
     for (i = 0; i < d; i++) {
@@ -438,6 +512,58 @@ void matmul(float* xout, float* x, float* w, int n, int d) {
         }
         xout[i] = val;
     }
+}
+
+int matmul_calls = 0;
+int matmul_errors = 0;        // matmuls that do not match the CPU
+float matmul_max_diff = 0.0f; // largest difference, relative to the largest output
+
+// compare a Vortex result with the CPU. the kernel adds in a different order,
+// so a tiny rounding difference is expected
+void check_matmul(float* y, float* x, float* w, int n, int d) {
+    std::vector<float> ref(d);
+    matmul_cpu(ref.data(), x, w, n, d);
+    float peak = 0.0f;
+    for (int i = 0; i < d; i++) { peak = fmaxf(peak, fabsf(ref[i])); }
+    bool ok = true;
+    for (int i = 0; i < d; i++) {
+        float diff = fabsf(y[i] - ref[i]) / peak;
+        if (!(diff <= 1e-4f)) { ok = false; } // written this way to catch NaN too
+        matmul_max_diff = fmaxf(matmul_max_diff, diff);
+    }
+    matmul_calls++;
+    if (!ok) { matmul_errors++; }
+}
+
+void matmul(float* xout, float* x, float* w, int n, int d) {
+    // W (d,n) @ x (n,) -> xout (d,)
+    // W is already on the device: same offset as on the CPU
+    kernel_arg.A_addr = w_addr + ((char*)w - (char*)w_host);
+    kernel_arg.M = d;
+    kernel_arg.N = n;
+
+    // one thread computes one row
+    uint32_t rows = d, grid_dim[1], block_dim[1];
+    RT_CHECK(vx_device_max_occupancy_grid(device, 1, &rows, grid_dim, block_dim));
+    vx_launch_info_t li = {};
+    li.struct_size  = sizeof(li);
+    li.kernel       = kernel;
+    li.args_host    = &kernel_arg;
+    li.args_size    = sizeof(kernel_arg);
+    li.ndim         = 1;
+    li.grid_dim[0]  = grid_dim[0];
+    li.block_dim[0] = block_dim[0];
+
+    // send x, run the kernel, read xout back
+    vx_event_h launch_ev = nullptr, read_ev = nullptr;
+    RT_CHECK(vx_enqueue_write(queue, x_buffer, 0, x, n * sizeof(float), 0, nullptr, nullptr));
+    RT_CHECK(vx_enqueue_launch(queue, &li, 0, nullptr, &launch_ev));
+    RT_CHECK(vx_enqueue_read(queue, xout, y_buffer, 0, d * sizeof(float), 1, &launch_ev, &read_ev));
+    RT_CHECK(vx_event_wait_value(read_ev, 1, VX_TIMEOUT_INFINITE));
+    vx_event_release(read_ev);
+    vx_event_release(launch_ev);
+
+    check_matmul(xout, x, w, n, d);
 }
 #endif
 
@@ -1301,6 +1427,8 @@ int main(int argc, char *argv[]) {
 
 #ifdef USE_CUDA
     create_cublas_handle();
+#else
+    vortex_init(&transformer);
 #endif
 
     // run!
@@ -1316,9 +1444,19 @@ int main(int argc, char *argv[]) {
     // memory and file handles cleanup
     free_sampler(&sampler);
     free_tokenizer(&tokenizer);
+#ifndef USE_CUDA
+    vortex_cleanup();
+#endif
     free_transformer(&transformer);
 #ifdef USE_CUDA
     destroy_cublas_handle();
+#else
+    printf("matmul: %d calls, largest difference from CPU: %g\n", matmul_calls, matmul_max_diff);
+    if (matmul_errors != 0) {
+        printf("Found %d errors!\n", matmul_errors);
+        return 1;
+    }
+    printf("PASSED!\n");
 #endif
     return 0;
 }
