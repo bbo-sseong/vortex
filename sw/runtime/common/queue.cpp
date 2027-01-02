@@ -439,6 +439,8 @@ vx_result_t Queue::enqueue_launch(const vx_launch_info_t* info,
             // Program the KMU DCRs via CMD_DCR_WRITE descriptors through
             // the CP ring. has_kernel / args_staged false → caller
             // pre-programmed those DCRs (legacy escape hatch).
+            
+            // Add batch function 
             #define WR(addr, val) do {                                        \
                 auto _r = device_->cp_submit_dcr_write((addr), (uint32_t)(val)); \
                 if (_r != VX_SUCCESS) {                                       \
@@ -446,9 +448,11 @@ vx_result_t Queue::enqueue_launch(const vx_launch_info_t* info,
                         device_->args_slot_release(args_addr, args_pooled);   \
                     if (kernel) kernel->release();                            \
                     *s = *e = now_ns();                                       \
+                    device_->cp_batch_end();                                  \
                     return _r;                                                \
                 }                                                             \
             } while (0)
+            device_->cp_batch_begin();
             if (has_kernel) {
                 WR(VX_DCR_KMU_STARTUP_ADDR0, program_pc & 0xffffffffu);
                 WR(VX_DCR_KMU_STARTUP_ADDR1, program_pc >> 32);
@@ -477,13 +481,15 @@ vx_result_t Queue::enqueue_launch(const vx_launch_info_t* info,
                 WR(VX_DCR_KMU_CLUSTER_DIM_Z, lg_in[2]);
             }
             #undef WR
-
+            
             *s = now_ns();
             // cp_submit_launch posts CMD_LAUNCH and polls Q_SEQNUM until
             // the engine retires (the engine retires only after Vortex
             // signals done, so Q_SEQNUM advance means the kernel
             // finished).
             r = device_->cp_submit_launch();
+            auto rbatch = device_->cp_batch_end();
+            if(rbatch != VX_SUCCESS)r = rbatch;
             *e = now_ns();
         }
 
