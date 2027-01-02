@@ -1,0 +1,29 @@
+# Model weights, logits and generated files
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.o
+*.so
+*.elf
+*.dump
+*.vxbin
+*.xclbin
+*.log
+*.bak
+*.pyc
+__pycache__/
+.venv/
+.env
+build/
+**/test_matmul
+**/test_int32
+**/test_fp32_perf
+/run_cpu
+/run_vortex
+
+# FP32 experiments and local data
+/fp32/verify*/
+/fp32/run_vortex_rope.c
+/config_perf/
+*.zip
