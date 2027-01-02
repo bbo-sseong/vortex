@@ -440,6 +440,7 @@ void matmul(float* xout, float* x, float* w, int n, int d) {
 // ----------------------------------------------------------------------------
 // Vortex: only matmul runs on the device
 
+//matmul host runtime variable
 vx_device_h device   = nullptr;
 vx_queue_h  queue    = nullptr;
 vx_module_h module_  = nullptr;
@@ -447,7 +448,19 @@ vx_kernel_h kernel   = nullptr;
 vx_buffer_h w_buffer = nullptr; // all weights of the model, uploaded once
 vx_buffer_h x_buffer = nullptr; // input vector of the current matmul
 vx_buffer_h y_buffer = nullptr; // output vector of the current matmul
+
+//att host runtime variable
+vx_kernel_h att_kernel = nullptr; 
+vx_buffer_h q_buffer   = nullptr; // 288
+vx_buffer_h k_buffer   = nullptr; // 256*288 all pos info
+vx_buffer_h v_buffer   = nullptr; // 256*288 all pos info
+vx_buffer_h att_buffer = nullptr; // 6*256 per head
+vx_buffer_h xb_buffer  = nullptr; // 288 result of att
+
+
 kernel_arg_t kernel_arg = {};
+attention_arg_t att_arg = {};
+
 uint64_t w_addr = 0;            // where the weights start on the device
 float* w_host = nullptr;        // where the weights start on the CPU
 
@@ -457,8 +470,21 @@ void vortex_cleanup() {
         if (x_buffer) vx_buffer_release(x_buffer);
         if (y_buffer) vx_buffer_release(y_buffer);
         if (kernel)   vx_kernel_release(kernel);
+
+        
+        
+
+        // attention bufer free
+        if (q_buffer)   vx_buffer_release(q_buffer);
+        if (k_buffer)   vx_buffer_release(k_buffer);
+        if (v_buffer)   vx_buffer_release(v_buffer);
+        if (att_buffer) vx_buffer_release(att_buffer);
+        if (xb_buffer)  vx_buffer_release(xb_buffer);
+        if (att_kernel) vx_kernel_release(att_kernel);
+
         if (module_)  vx_module_release(module_);
         if (queue)    vx_queue_release(queue);
+
         vx_device_dump_perf(device, stdout); // total of all matmuls
         vx_device_release(device);
     }
@@ -496,8 +522,32 @@ void vortex_init(Transformer* t) {
     RT_CHECK(vx_buffer_create(device, y_size, VX_MEM_WRITE, &y_buffer));
     RT_CHECK(vx_buffer_address(y_buffer, &kernel_arg.y_addr));
 
+    //init vuffer for attention kernel
+    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+    uint64_t q_size = p->dim * sizeof(float);
+    uint64_t k_size = p->seq_len * kv_dim * sizeof(float);
+    uint64_t v_size = p->seq_len * kv_dim * sizeof(float);
+    uint64_t att_size = p->n_heads * p->seq_len * sizeof(float);
+    uint64_t xb_size = p->dim * sizeof(float);
+    RT_CHECK(vx_buffer_create(device, q_size, VX_MEM_READ, &q_buffer));
+    RT_CHECK(vx_buffer_address(q_buffer, &att_arg.q_addr));
+    RT_CHECK(vx_buffer_create(device, k_size, VX_MEM_READ, &k_buffer));
+    RT_CHECK(vx_buffer_address(k_buffer, &att_arg.k_addr));
+    RT_CHECK(vx_buffer_create(device, v_size, VX_MEM_READ, &v_buffer));
+    RT_CHECK(vx_buffer_address(v_buffer, &att_arg.v_addr));
+    RT_CHECK(vx_buffer_create(device, att_size,VX_MEM_READ | VX_MEM_WRITE, &att_buffer));
+    RT_CHECK(vx_buffer_address(att_buffer, &att_arg.att_addr));
+    RT_CHECK(vx_buffer_create(device, xb_size, VX_MEM_WRITE, &xb_buffer));
+    RT_CHECK(vx_buffer_address(xb_buffer, &att_arg.xb_addr));
+    att_arg.seq_len   = p->seq_len;
+    att_arg.n_heads   = p->n_heads;
+    att_arg.head_size = p->dim / p->n_heads;
+    att_arg.kv_dim    = kv_dim;
+    att_arg.kv_mul    = p->n_heads / p->n_kv_heads;
+
     RT_CHECK(vx_module_load_file(device, "kernel.vxbin", &module_));
     RT_CHECK(vx_module_get_kernel(module_, "main", &kernel));
+    RT_CHECK(vx_module_get_kernel(module_, "kernel_att", &att_kernel));
 }
 
 // the original CPU matmul, kept as the reference for check_matmul
@@ -658,46 +708,141 @@ void multi_head_attention(int pos, Config* p, RunState* s, int kv_dim, int kv_mu
     multi_head_attention_kernel <<<p->n_heads, num_threads_lrg>>> (pos, p->seq_len, s->q, s->att, s->xb, s->key_cache, s->value_cache, kv_dim, kv_mul, head_size, loff);
 }
 #else
-void multi_head_attention(int pos, Config* p, RunState* s, int kv_dim, int kv_mul, int head_size, int loff) {
+
+
+void multi_head_attention_cpu(
+    float* xout, int pos, Config* p, RunState* s, int kv_dim, int kv_mul, int head_size, int loff) {
     int h;
     #pragma omp parallel for private(h)
     for (h = 0; h < p->n_heads; h++) {
-        // get the query vector for this head
         float* q = s->q + h * head_size;
-        // attention scores for this head
         float* att = s->att + h * p->seq_len;
-        // iterate over all timesteps, including the current one
         for (int t = 0; t <= pos; t++) {
-            // get the key vector for this head and at this timestep
             float* k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
-            // calculate the attention score as the dot product of q and k
             float score = 0.0f;
             for (int i = 0; i < head_size; i++) {
                 score += q[i] * k[i];
             }
+
             score /= sqrtf(head_size);
-            // save the score to the attention buffer
             att[t] = score;
         }
-
-        // softmax the scores to get attention weights, from 0..pos inclusively
         softmax(att, pos + 1);
-
-        // weighted sum of the values, store back into xb
-        float* xb = s->xb + h * head_size;
+        float* xb = xout + h * head_size;
         memset(xb, 0, head_size * sizeof(float));
         for (int t = 0; t <= pos; t++) {
-            // get the value vector for this head and at this timestep
             float* v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
-            // get the attention weight for this timestep
             float a = att[t];
-            // accumulate the weighted value into xb
             for (int i = 0; i < head_size; i++) {
                 xb[i] += a * v[i];
             }
         }
     }
 }
+
+int attention_calls = 0;
+int attention_errors = 0;
+float attention_max_diff = 0.0f;
+
+void check_attention(int pos, Config* p, RunState* s, int kv_dim, int kv_mul, int head_size, int loff) {
+    std::vector<float> ref(p->dim);
+    multi_head_attention_cpu(
+        ref.data(), pos, p, s,
+        kv_dim, kv_mul, head_size, loff
+    );
+    float peak = 0.0f;
+    for (int i = 0; i < p->dim; i++) {
+        peak = fmaxf(peak, fabsf(ref[i]));
+    }
+    bool ok = true;
+    for (int i = 0; i < p->dim; i++) {
+        float diff = fabsf(s->xb[i] - ref[i])/ fmaxf(peak, 1e-8f);
+        if (!(diff <= 1e-4f)) {
+            ok = false;
+        }
+        attention_max_diff = fmaxf(
+            attention_max_diff, diff
+        );
+    }
+    attention_calls++;
+    if (!ok) {
+        attention_errors++;
+    }
+}
+
+void multi_head_attention(int pos, Config* p, RunState* s, int kv_dim, int kv_mul, int head_size, int loff) {
+    att_arg.pos = pos;
+    uint64_t q_size = p->dim * sizeof(float);
+    //seq_len 만큼의 크기가 아닌 필요한 만큼만 보낸다 pos가 마지막이 아니라면 모든 buffer를 사용할 필요가 없다.
+    uint64_t kv_size = (uint64_t)(pos + 1) * kv_dim * sizeof(float);
+    uint64_t xb_size = p->dim * sizeof(float);
+    RT_CHECK(vx_enqueue_write(queue, q_buffer, 0, s->q, q_size, 0, nullptr, nullptr));
+    RT_CHECK(vx_enqueue_write(queue, k_buffer, 0, s->key_cache + loff, kv_size, 0, nullptr, nullptr));
+    RT_CHECK(vx_enqueue_write(queue, v_buffer, 0, s->value_cache + loff, kv_size, 0, nullptr, nullptr));
+    
+    uint32_t heads = p->n_heads, grid_dim[1], block_dim[1];
+    RT_CHECK(vx_device_max_occupancy_grid(device, 1, &heads, grid_dim, block_dim));
+
+    vx_launch_info_t li = {};
+    li.struct_size  = sizeof(li);
+    li.kernel       = att_kernel;
+    li.args_host    = &att_arg;
+    li.args_size    = sizeof(att_arg);
+    li.ndim         = 1;
+    li.grid_dim[0]  = grid_dim[0];
+    li.block_dim[0] = block_dim[0];
+    vx_event_h launch_ev = nullptr, read_ev = nullptr;
+    RT_CHECK(vx_enqueue_launch(queue, &li, 0, nullptr, &launch_ev));
+    RT_CHECK(vx_enqueue_read(queue, s->xb , xb_buffer, 0, xb_size, 1, &launch_ev, &read_ev));
+    RT_CHECK(vx_event_wait_value(read_ev, 1, VX_TIMEOUT_INFINITE));
+
+    vx_event_release(read_ev);
+    vx_event_release(launch_ev);
+    check_attention(pos, p, s,kv_dim, kv_mul, head_size, loff);
+    // int h;
+    // #pragma omp parallel for private(h)
+    // for (h = 0; h < p->n_heads; h++) {
+    //     // get the query vector for this head
+    //     float* q = s->q + h * head_size;
+    //     // attention scores for this head
+    //     float* att = s->att + h * p->seq_len;
+    //     // iterate over all timesteps, including the current one
+    //     for (int t = 0; t <= pos; t++) {
+    //         // get the key vector for this head and at this timestep
+    //         float* k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
+    //         // calculate the attention score as the dot product of q and k
+    //         float score = 0.0f;
+    //         for (int i = 0; i < head_size; i++) {
+    //             score += q[i] * k[i];
+    //         }
+    //         score /= sqrtf(head_size);
+    //         // save the score to the attention buffer
+    //         att[t] = score;
+    //     }
+
+    //     // softmax the scores to get attention weights, from 0..pos inclusively
+    //     softmax(att, pos + 1);
+
+    //     // weighted sum of the values, store back into xb
+    //     float* xb = s->xb + h * head_size;
+    //     memset(xb, 0, head_size * sizeof(float));
+    //     for (int t = 0; t <= pos; t++) {
+    //         // get the value vector for this head and at this timestep
+    //         float* v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
+    //         // get the attention weight for this timestep
+    //         float a = att[t];
+    //         // accumulate the weighted value into xb
+    //         for (int i = 0; i < head_size; i++) {
+    //             xb[i] += a * v[i];
+    //         }
+    //     }
+    // }
+
+
+}
+
+
+
 #endif
 
 #ifdef USE_CUDA
@@ -1452,8 +1597,10 @@ int main(int argc, char *argv[]) {
     destroy_cublas_handle();
 #else
     printf("matmul: %d calls, largest difference from CPU: %g\n", matmul_calls, matmul_max_diff);
-    if (matmul_errors != 0) {
-        printf("Found %d errors!\n", matmul_errors);
+    printf("attention: %d calls, largest difference from CPU: %g\n",attention_calls, attention_max_diff);
+    if (matmul_errors != 0|| attention_errors != 0) {
+        printf("Matmal errors %d !\n", matmul_errors);
+        printf("Attention errors: %d\n", attention_errors);
         return 1;
     }
     printf("PASSED!\n");
